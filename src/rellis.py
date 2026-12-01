@@ -9,7 +9,7 @@ from torch.utils.data import Dataset
 
 from src.classes import RAW_TO_TRAIN
 
-ROOT = Path("database/rellis3d")
+ROOT = Path("D:/datasets/rellis3d")
 IMG_ROOT  = ROOT / "Rellis_3D_pylon_camera_node" / "Rellis-3D"
 LBL_ROOT  = ROOT / "Rellis_3D_pylon_camera_node_label_id" / "Rellis-3D"
 BIN_ROOT  = ROOT / "Rellis_3D_os1_cloud_node_kitti_bin" / "Rellis-3D"
@@ -80,10 +80,14 @@ def load_T_cam_lidar(seq):
 
 
 # ---------------- LiDAR ----------------
+def load_scan_points(seq, idx):
+    path = BIN_ROOT / seq / "os1_cloud_node_kitti_bin" / f"{idx:06d}.bin"
+    return np.fromfile(path, dtype=np.float32).reshape(-1, 4)[:, :3]
+
+
 def load_scan(seq, idx):
-    b = BIN_ROOT / seq / "os1_cloud_node_kitti_bin" / f"{idx:06d}.bin"
+    pts = load_scan_points(seq, idx)
     l = PLBL_ROOT / seq / "os1_cloud_node_semantickitti_label_id" / f"{idx:06d}.label"
-    pts = np.fromfile(b, dtype=np.float32).reshape(-1, 4)[:, :3]
     raw = np.fromfile(l, dtype=np.uint32) & 0xFFFF
     return pts, RAW_TO_TRAIN[np.minimum(raw, 255)]
 

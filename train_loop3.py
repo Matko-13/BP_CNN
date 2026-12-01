@@ -2,6 +2,7 @@ import csv
 import random
 import time
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -18,7 +19,7 @@ from src.rellis import (
     RELLISDataset,
     load_K,
     load_T_cam_lidar,
-    load_scan,
+    load_scan_points,
     project,
 )
 
@@ -39,7 +40,7 @@ def build_model(mod):
 def build_depth_map(seq: str, frame: int, w: int, h: int, k_cache: dict, lidar_offset: int = 0) -> np.ndarray:
     depth = np.zeros((h, w), dtype=np.float32)
     try:
-        pts, _ = load_scan(seq, frame + lidar_offset)
+        pts = load_scan_points(seq, frame + lidar_offset)
     except FileNotFoundError:
         return depth
 
@@ -73,35 +74,32 @@ def build_depth_map(seq: str, frame: int, w: int, h: int, k_cache: dict, lidar_o
     return depth
 
 
-def make_collate_fn(augment: bool, k_cache: dict):
-    def collate(batch):
-        inputs, targets = [], []
-        for sample in batch:
-            img, ann = sample["image"], sample["annotation"]
-            depth = build_depth_map(
-                sample["seq"], int(sample["frame"]), img.shape[1], img.shape[0], k_cache, LIDAR_OFFSET
-            )
-            x = np.concatenate([img.astype(np.float32) / 255.0, depth[..., None]], axis=-1)
+def collate_batch(batch, *, augment: bool, k_cache: dict):
+    inputs, targets = [], []
+    for sample in batch:
+        img, ann = sample["image"], sample["annotation"]
+        depth = build_depth_map(
+            sample["seq"], int(sample["frame"]), img.shape[1], img.shape[0], k_cache, LIDAR_OFFSET
+        )
+        x = np.concatenate([img.astype(np.float32) / 255.0, depth[..., None]], axis=-1)
 
-            if augment:
-                if random.random() < 0.5:
-                    x, ann = x[:, ::-1], ann[:, ::-1]
-                h, w = ann.shape[:2]
-                crop_h, crop_w = 480, 720
-                if h >= crop_h and w >= crop_w:
-                    top = random.randint(0, h - crop_h)
-                    left = random.randint(0, w - crop_w)
-                    x = x[top:top + crop_h, left:left + crop_w]
-                    ann = ann[top:top + crop_h, left:left + crop_w]
+        if augment:
+            if random.random() < 0.5:
+                x, ann = x[:, ::-1], ann[:, ::-1]
+            h, w = ann.shape[:2]
+            crop_h, crop_w = 480, 720
+            if h >= crop_h and w >= crop_w:
+                top = random.randint(0, h - crop_h)
+                left = random.randint(0, w - crop_w)
+                x = x[top:top + crop_h, left:left + crop_w]
+                ann = ann[top:top + crop_h, left:left + crop_w]
 
-            inputs.append(np.ascontiguousarray(x))
-            targets.append(np.ascontiguousarray(ann))
+        inputs.append(np.ascontiguousarray(x))
+        targets.append(np.ascontiguousarray(ann))
 
-        x_tensor = torch.from_numpy(np.stack(inputs)).permute(0, 3, 1, 2)  # B,C,H,W
-        y_tensor = torch.from_numpy(np.stack(targets))
-        return x_tensor, y_tensor
-
-    return collate
+    x_tensor = torch.from_numpy(np.stack(inputs)).permute(0, 3, 1, 2)  # B,C,H,W
+    y_tensor = torch.from_numpy(np.stack(targets))
+    return x_tensor, y_tensor
 
 
 def to_device(images, targets, device):
@@ -162,7 +160,7 @@ def train(mod):
         train_set,
         batch_size,
         shuffle=True,
-        collate_fn=make_collate_fn(True, train_k_cache),
+        collate_fn=partial(collate_batch, augment=True, k_cache=train_k_cache),
         num_workers=workers,
         persistent_workers=workers > 0,
     )
@@ -170,7 +168,7 @@ def train(mod):
         test_set,
         batch_size,
         shuffle=False,
-        collate_fn=make_collate_fn(False, test_k_cache),
+        collate_fn=partial(collate_batch, augment=False, k_cache=test_k_cache),
         num_workers=workers,
         persistent_workers=workers > 0,
     )
@@ -178,7 +176,7 @@ def train(mod):
         val_set,
         batch_size,
         shuffle=False,
-        collate_fn=make_collate_fn(False, val_k_cache),
+        collate_fn=partial(collate_batch, augment=False, k_cache=val_k_cache),
         num_workers=workers,
         persistent_workers=workers > 0,
     )
@@ -189,7 +187,7 @@ def train(mod):
 
     out_dir.mkdir(parents=True, exist_ok=True)
     csv_path = out_dir / f"metrics_{datetime.now():%Y%m%d_%H%M%S}.csv"
-    fieldnames = ["epoch", "train_loss", "val_loss", "accuracy", "miou", "f1", "epoch_seconds"]
+    fieldnames = ["epoch", "train_loss", "test_loss", "accuracy", "miou", "f1", "epoch_seconds"]
 
     optimizer = optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     best_miou = -1.0
@@ -216,7 +214,7 @@ def train(mod):
             m = evaluate(model, test_loader, device)
 
             print(
-                f"Epoch {epoch}/{num_epochs} | train loss {train_loss:.4f} | val loss {m['loss']:.4f} | "
+                f"Epoch {epoch}/{num_epochs} | train loss {train_loss:.4f} | test loss {m['loss']:.4f} | "
                 f"acc {m['accuracy']:.2f}% | mIoU {m['miou']:.2f}% | F1 {m['f1']:.2f}% | "
                 f"time {epoch_time:.1f}s"
             )
@@ -237,25 +235,24 @@ def train(mod):
                 torch.save(model.state_dict(), out_dir / "best_model.pt")
 
 
-    model_eval.load_state_dict(torch.load(out_dir / "best_model.pt", map_location="cpu"))
-    model_eval.to(device)
-    m = evaluate(model_eval, val_loader, device)
+        model_eval.load_state_dict(torch.load(out_dir / "best_model.pt", map_location="cpu"))
+        model_eval.to(device)
+        m = evaluate(model_eval, val_loader, device)
 
-    writer.writerow({
-        "epoch": "final_test",
-        "train_loss": round(train_loss, 6),
-        "val_loss": round(m["loss"], 6),
-        "accuracy": round(m["accuracy"], 4),
-        "miou": round(m["miou"], 4),
-        "f1": round(m["f1"], 4),
-        "epoch_seconds": round(epoch_time, 2),
-    })
-    f.flush()
+        writer.writerow({
+            "epoch": "final_test",
+            "train_loss": round(train_loss, 6),
+            "test_loss": round(m["loss"], 6),
+            "accuracy": round(m["accuracy"], 4),
+            "miou": round(m["miou"], 4),
+            "f1": round(m["f1"], 4),
+            "epoch_seconds": round(epoch_time, 2),
+        })
 
     torch.save(model.state_dict(), out_dir / "last_model.pt")
     print(f"CSV uložené do: {csv_path}")
 
 
 if __name__ == "__main__":
-    train(1)
     train(4)
+    train(1)
