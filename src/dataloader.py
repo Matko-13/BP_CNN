@@ -82,14 +82,12 @@ class RUGDDataset(Dataset):
         image_uncut = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
         annotation_BGR_uncut = cv2.imread(str(ann_path), cv2.IMREAD_COLOR)
 
-        # Orezanie na stred (rovnako ako v C++)
         start_x = (image_uncut.shape[1] - self.t_width) // 2
         start_y = (image_uncut.shape[0] - self.t_height) // 2
 
         image = image_uncut[start_y:start_y + self.t_height, start_x:start_x + self.t_width].copy()
         annotation_BGR = annotation_BGR_uncut[start_y:start_y + self.t_height, start_x:start_x + self.t_width].copy()
-
-        # OpenCV nacitava BGR; vsetky pixely prevedieme naraz cez NumPy.
+        
         annotation = annotation_to_ids(annotation_BGR)
 
         return {

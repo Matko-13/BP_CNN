@@ -1,3 +1,4 @@
+import csv
 import random
 import time
 from datetime import datetime
@@ -8,46 +9,100 @@ import torch
 import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import DataLoader
-from torch.utils.tensorboard import SummaryWriter
 
-from src.fast_scnn import FSCN
 from src.cnn_v1 import CNN_1
-
-
-from src.dataloader import RUGDDataset
+from src.fast_scnn import FSCN
+from src.rellis import (
+    ORIG_H,
+    ORIG_W,
+    RELLISDataset,
+    load_K,
+    load_T_cam_lidar,
+    load_scan,
+    project,
+)
 
 N_CLASSES = 25
+IN_CHANNELS = 4  
+MAX_DEPTH = 80.0
+LIDAR_OFFSET = 0
+IMAGE_SIZE = (768, 480)
 
-# ----------------------------------------------------------------------------
-# Data
-# ----------------------------------------------------------------------------
-def make_collate_fn(augment):
+
+def build_depth_map(seq: str, frame: int, w: int, h: int, k_cache: dict, lidar_offset: int = 0) -> np.ndarray:
+    depth = np.zeros((h, w), dtype=np.float32)
+    try:
+        pts, _ = load_scan(seq, frame + lidar_offset)
+    except FileNotFoundError:
+        return depth
+
+    if len(pts) == 0:
+        return depth
+
+    if seq not in k_cache:
+        sx, sy = w / ORIG_W, h / ORIG_H
+        k_base = load_K(seq, scale=1.0)
+        k_scaled = k_base.copy()
+        k_scaled[0, 0] *= sx
+        k_scaled[0, 2] *= sx
+        k_scaled[1, 1] *= sy
+        k_scaled[1, 2] *= sy
+        k_cache[seq] = k_scaled
+
+    u, v, z, _ = project(pts, load_T_cam_lidar(seq), k_cache[seq], w, h)
+    if len(z) == 0:
+        return depth
+
+    ui = np.clip(u.astype(np.int32), 0, w - 1)
+    vi = np.clip(v.astype(np.int32), 0, h - 1)
+    z_clip = np.clip(z.astype(np.float32), 0.0, MAX_DEPTH)
+
+    z_buf = np.full((h, w), MAX_DEPTH, dtype=np.float32)
+    np.minimum.at(z_buf, (vi, ui), z_clip)
+
+    hit = np.zeros((h, w), dtype=bool)
+    hit[vi, ui] = True
+    depth[hit] = z_buf[hit] / MAX_DEPTH
+    return depth
+
+
+def make_collate_fn(augment: bool, k_cache: dict):
     def collate(batch):
-        images, targets = [], []
+        inputs, targets = [], []
         for sample in batch:
             img, ann = sample["image"], sample["annotation"]
+            depth = build_depth_map(
+                sample["seq"], int(sample["frame"]), img.shape[1], img.shape[0], k_cache, LIDAR_OFFSET
+            )
+            x = np.concatenate([img.astype(np.float32) / 255.0, depth[..., None]], axis=-1)
+
             if augment:
-                if random.random() < 0.5:                      # horizontal flip
-                    img, ann = img[:, ::-1], ann[:, ::-1]
-                h, w = ann.shape[:2]                           # random crop 512x512
-                top, left = random.randint(0, h - 512), random.randint(0, w - 512)
-                img = img[top:top + 512, left:left + 512]
-                ann = ann[top:top + 512, left:left + 512]
-            images.append(np.ascontiguousarray(img))
+                if random.random() < 0.5:
+                    x, ann = x[:, ::-1], ann[:, ::-1]
+                h, w = ann.shape[:2]
+                if h >= 512 and w >= 512:
+                    top, left = random.randint(0, h - 512), random.randint(0, w - 512)
+                    x = x[top:top + 512, left:left + 512]
+                    ann = ann[top:top + 512, left:left + 512]
+
+            inputs.append(np.ascontiguousarray(x))
             targets.append(np.ascontiguousarray(ann))
-        images = torch.from_numpy(np.stack(images)).permute(0, 3, 1, 2)   # B,H,W,C -> B,C,H,W
-        targets = torch.from_numpy(np.stack(targets))
-        return images, targets
+
+        x_tensor = torch.from_numpy(np.stack(inputs)).permute(0, 3, 1, 2)  # B,C,H,W
+        y_tensor = torch.from_numpy(np.stack(targets))
+        return x_tensor, y_tensor
+
     return collate
 
 
 def to_device(images, targets, device):
-    return images.to(device).float() / 255.0, targets.to(device).long()
+    return images.to(device).float(), targets.to(device).long()
+
 
 @torch.no_grad()
 def evaluate(model, loader, device):
     model.eval()
-    conf = torch.zeros(N_CLASSES, N_CLASSES, dtype=torch.long, device=device)  
+    conf = torch.zeros(N_CLASSES, N_CLASSES, dtype=torch.long, device=device)
     loss_sum = 0.0
 
     for images, targets in loader:
@@ -55,98 +110,120 @@ def evaluate(model, loader, device):
         outputs = model(images)
         loss_sum += F.cross_entropy(outputs, targets).item()
         preds = outputs.argmax(1)
-        conf += torch.bincount((targets * N_CLASSES + preds).flatten(),
-                               minlength=N_CLASSES ** 2).view(N_CLASSES, N_CLASSES)
+        conf += torch.bincount(
+            (targets * N_CLASSES + preds).flatten(),
+            minlength=N_CLASSES ** 2,
+        ).view(N_CLASSES, N_CLASSES)
 
     model.train()
 
     tp = conf.diag().float()
     fp = conf.sum(0) - tp
     fn = conf.sum(1) - tp
-    iou = tp / (tp + fp + fn)            # trieda, ktora sa nevyskytla, da NaN
+    iou = tp / (tp + fp + fn)
     f1 = 2 * tp / (2 * tp + fp + fn)
 
     return {
         "loss": loss_sum / len(loader),
         "accuracy": (tp.sum() / conf.sum()).item() * 100,
-        "miou": iou.nanmean().item() * 100,   # nanmean preskoci chybajuce triedy
+        "miou": iou.nanmean().item() * 100,
         "f1": f1.nanmean().item() * 100,
     }
+
 
 def train(mod):
     num_epochs = 45
     lr = 1e-3
     batch_size = 8
-    image_dir = "database/RUGD_frames_database"
-    annot_dir = "database/RUGD_annotations_database"
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using {device}")
 
-    train_set = RUGDDataset(image_dir, annot_dir, train_split=0.8, is_train=True, seed=1313)
-    test_set = RUGDDataset(image_dir, annot_dir, train_split=0.8, is_train=False, seed=1313)
-    print(f"Training samples: {len(train_set)}, testing samples: {len(test_set)}")
+    train_set = RELLISDataset(split="train", size=IMAGE_SIZE)
+    val_set = RELLISDataset(split="val", size=IMAGE_SIZE)
+    print(f"Training samples: {len(train_set)}, validation samples: {len(val_set)}")
+
+    train_k_cache = {}
+    val_k_cache = {}
 
     workers = 0 if device.type == "cpu" else 4
-    train_loader = DataLoader(train_set, batch_size, shuffle=True,
-                              collate_fn=make_collate_fn(True),
-                              num_workers=workers, persistent_workers=workers > 0)
-    test_loader = DataLoader(test_set, batch_size, shuffle=False,
-                             collate_fn=make_collate_fn(True),
-                             num_workers=workers, persistent_workers=workers > 0)
+    train_loader = DataLoader(
+        train_set,
+        batch_size,
+        shuffle=True,
+        collate_fn=make_collate_fn(True, train_k_cache),
+        num_workers=workers,
+        persistent_workers=workers > 0,
+    )
+    val_loader = DataLoader(
+        val_set,
+        batch_size,
+        shuffle=False,
+        collate_fn=make_collate_fn(False, val_k_cache),
+        num_workers=workers,
+        persistent_workers=workers > 0,
+    )
 
     if mod == 1:
-        model = CNN_1(N_CLASSES).to(device)
-        Path("results/UNET").mkdir(parents=True, exist_ok=True)
-        writer = SummaryWriter(f"results/UNET/data{datetime.now():%Y%m%d_%H%M%S}")
-    if mod == 4:
-            model = FSCN(N_CLASSES).to(device)
-            Path("results/FSCN").mkdir(parents=True, exist_ok=True)
-            writer = SummaryWriter(f"results/FSCN/data{datetime.now():%Y%m%d_%H%M%S}")
+        model = CNN_1(IN_CHANNELS, N_CLASSES).to(device)
+        out_dir = Path("results/UNET_4CH")
+    elif mod == 4:
+        model = FSCN(N_CLASSES, in_ch=IN_CHANNELS).to(device)
+        out_dir = Path("results/FSCN_4CH")
+    else:
+        raise ValueError(f"Neznámy model mod={mod}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = out_dir / f"metrics_{datetime.now():%Y%m%d_%H%M%S}.csv"
+    fieldnames = ["epoch", "train_loss", "val_loss", "accuracy", "miou", "f1", "epoch_seconds"]
 
     optimizer = optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     best_miou = -1.0
 
-    for epoch in range(1, num_epochs + 1):
-        start = time.perf_counter()
-        train_loss = 0.0
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
 
-        for images, targets in train_loader:
-            images, targets = to_device(images, targets, device)
-            loss = F.cross_entropy(model(images), targets)
+        for epoch in range(1, num_epochs + 1):
+            start = time.perf_counter()
+            train_loss = 0.0
 
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
-            train_loss += loss.item()
+            for images, targets in train_loader:
+                images, targets = to_device(images, targets, device)
+                loss = F.cross_entropy(model(images), targets)
 
-        epoch_time = time.perf_counter() - start    
-        train_loss /= len(train_loader)
-        m = evaluate(model, test_loader, device)
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+                train_loss += loss.item()
 
-        print(f"Epoch {epoch}/{num_epochs} | train loss {train_loss:.4f} | test loss {m['loss']:.4f} | "
-              f"acc {m['accuracy']:.2f}% | mIoU {m['miou']:.2f}% | F1 {m['f1']:.2f}% | "
-              f"time {epoch_time:.1f}s")
+            epoch_time = time.perf_counter() - start
+            train_loss /= len(train_loader)
+            m = evaluate(model, val_loader, device)
 
-        writer.add_scalars("Loss", {"train": train_loss, "test": m["loss"]}, epoch)
-        writer.add_scalar("Metrics/accuracy", m["accuracy"], epoch)
-        writer.add_scalar("Metrics/mIoU", m["miou"], epoch)
-        writer.add_scalar("Metrics/F1", m["f1"], epoch)
-        writer.add_scalar("Time/epoch_seconds", epoch_time, epoch)
+            print(
+                f"Epoch {epoch}/{num_epochs} | train loss {train_loss:.4f} | val loss {m['loss']:.4f} | "
+                f"acc {m['accuracy']:.2f}% | mIoU {m['miou']:.2f}% | F1 {m['f1']:.2f}% | "
+                f"time {epoch_time:.1f}s"
+            )
 
-        if m["miou"] > best_miou:
-            best_miou = m["miou"]
-            if mod == 1:
-                torch.save(model.state_dict(), f"results/UNET/best_model.pt")
-            if mod == 4:
-                torch.save(model.state_dict(), f"results/FSCN/best_model.pt")
+            writer.writerow({
+                "epoch": epoch,
+                "train_loss": round(train_loss, 6),
+                "val_loss": round(m["loss"], 6),
+                "accuracy": round(m["accuracy"], 4),
+                "miou": round(m["miou"], 4),
+                "f1": round(m["f1"], 4),
+                "epoch_seconds": round(epoch_time, 2),
+            })
+            f.flush()
 
-    if mod == 1:
-        torch.save(model.state_dict(), f"results/UNET/last_model.pt")
-    if mod == 4:
-        torch.save(model.state_dict(), f"results/FSCN/last_model.pt")
+            if m["miou"] > best_miou:
+                best_miou = m["miou"]
+                torch.save(model.state_dict(), out_dir / "best_model.pt")
 
-    writer.close()
+    torch.save(model.state_dict(), out_dir / "last_model.pt")
+    print(f"CSV uložené do: {csv_path}")
 
 
 if __name__ == "__main__":
