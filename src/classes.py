@@ -1,6 +1,5 @@
 import numpy as np
 
-# (raw_id, názov, (R, G, B))
 RELLIS_CLASSES = [
     (0,  "void",     (0, 0, 0)),
     (1,  "dirt",     (108, 64, 20)),

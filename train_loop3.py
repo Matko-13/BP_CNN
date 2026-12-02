@@ -13,21 +13,14 @@ from torch.utils.data import DataLoader
 
 from src.cnn_v1 import CNN_1
 from src.fast_scnn import FSCN
-from src.rellis import (
-    ORIG_H,
-    ORIG_W,
-    RELLISDataset,
-    load_K,
-    load_T_cam_lidar,
-    load_scan_points,
-    project,
-)
+from src.rellis import MAX_DEPTH as RELLIS_MAX_DEPTH
+from src.rellis import RELLISDataset
 
 N_CLASSES = 20
-IN_CHANNELS = 4  
+IN_CHANNELS = 4
 MAX_DEPTH = 80.0
-LIDAR_OFFSET = 0
 IMAGE_SIZE = (1024, 640)
+
 
 def build_model(mod):
     if mod == 1:
@@ -37,50 +30,27 @@ def build_model(mod):
     raise ValueError(f"Neznámy model mod={mod}")
 
 
-def build_depth_map(seq: str, frame: int, w: int, h: int, k_cache: dict, lidar_offset: int = 0) -> np.ndarray:
-    depth = np.zeros((h, w), dtype=np.float32)
-    try:
-        pts = load_scan_points(seq, frame + lidar_offset)
-    except FileNotFoundError:
-        return depth
-
-    if len(pts) == 0:
-        return depth
-
-    if seq not in k_cache:
-        sx, sy = w / ORIG_W, h / ORIG_H
-        k_base = load_K(seq, scale=1.0)
-        k_scaled = k_base.copy()
-        k_scaled[0, 0] *= sx
-        k_scaled[0, 2] *= sx
-        k_scaled[1, 1] *= sy
-        k_scaled[1, 2] *= sy
-        k_cache[seq] = k_scaled
-
-    u, v, z, _ = project(pts, load_T_cam_lidar(seq), k_cache[seq], w, h)
-    if len(z) == 0:
-        return depth
-
-    ui = np.clip(u.astype(np.int32), 0, w - 1)
-    vi = np.clip(v.astype(np.int32), 0, h - 1)
-    z_clip = np.clip(z.astype(np.float32), 0.0, MAX_DEPTH)
-
-    z_buf = np.full((h, w), MAX_DEPTH, dtype=np.float32)
-    np.minimum.at(z_buf, (vi, ui), z_clip)
-
-    hit = np.zeros((h, w), dtype=bool)
-    hit[vi, ui] = True
-    depth[hit] = z_buf[hit] / MAX_DEPTH
-    return depth
+def prepare_lidar_channel(lidar: np.ndarray) -> np.ndarray:
+    """Prevedie hĺbkovú mapu z RELLISDataset na normalizovaný kanál [0, 1]."""
+    depth = np.asarray(lidar, dtype=np.float32)
+    if depth.ndim == 3:
+        depth = depth[..., 0]
+    if MAX_DEPTH != RELLIS_MAX_DEPTH:
+        mask = depth > 0.0
+        z_est = (1.0 - depth) * RELLIS_MAX_DEPTH
+        scaled = np.zeros_like(depth, dtype=np.float32)
+        scaled[mask] = np.clip(1.0 - z_est[mask] / MAX_DEPTH, 0.0, 1.0)
+        return scaled
+    return np.clip(depth, 0.0, 1.0)
 
 
-def collate_batch(batch, *, augment: bool, k_cache: dict):
+def collate_batch(batch, *, augment: bool):
     inputs, targets = [], []
     for sample in batch:
-        img, ann = sample["image"], sample["annotation"]
-        depth = build_depth_map(
-            sample["seq"], int(sample["frame"]), img.shape[1], img.shape[0], k_cache, LIDAR_OFFSET
-        )
+        img = sample["image"]
+        ann = sample["annotation"]
+        depth = prepare_lidar_channel(sample["lidar"])
+
         x = np.concatenate([img.astype(np.float32) / 255.0, depth[..., None]], axis=-1)
 
         if augment:
@@ -97,7 +67,7 @@ def collate_batch(batch, *, augment: bool, k_cache: dict):
         inputs.append(np.ascontiguousarray(x))
         targets.append(np.ascontiguousarray(ann))
 
-    x_tensor = torch.from_numpy(np.stack(inputs)).permute(0, 3, 1, 2)  # B,C,H,W
+    x_tensor = torch.from_numpy(np.stack(inputs)).permute(0, 3, 1, 2)  # B, C, H, W
     y_tensor = torch.from_numpy(np.stack(targets))
     return x_tensor, y_tensor
 
@@ -146,21 +116,17 @@ def train(mod):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using {device}")
 
-    train_set = RELLISDataset(split="train", size=IMAGE_SIZE)
-    test_set = RELLISDataset(split="test",  size=IMAGE_SIZE)
-    val_set = RELLISDataset(split="val", size=IMAGE_SIZE)
+    train_set = RELLISDataset(split="train", size=IMAGE_SIZE, center_crop=False)
+    test_set = RELLISDataset(split="test", size=IMAGE_SIZE, center_crop=True)
+    val_set = RELLISDataset(split="val", size=IMAGE_SIZE, center_crop=True)
     print(f"Training samples: {len(train_set)}, test samples: {len(test_set)}")
-
-    train_k_cache = {}
-    test_k_cache = {}
-    val_k_cache = {}
 
     workers = 0 if device.type == "cpu" else 4
     train_loader = DataLoader(
         train_set,
         batch_size,
         shuffle=True,
-        collate_fn=partial(collate_batch, augment=True, k_cache=train_k_cache),
+        collate_fn=partial(collate_batch, augment=True),
         num_workers=workers,
         persistent_workers=workers > 0,
     )
@@ -168,7 +134,7 @@ def train(mod):
         test_set,
         batch_size,
         shuffle=False,
-        collate_fn=partial(collate_batch, augment=False, k_cache=test_k_cache),
+        collate_fn=partial(collate_batch, augment=False),
         num_workers=workers,
         persistent_workers=workers > 0,
     )
@@ -176,7 +142,7 @@ def train(mod):
         val_set,
         batch_size,
         shuffle=False,
-        collate_fn=partial(collate_batch, augment=False, k_cache=val_k_cache),
+        collate_fn=partial(collate_batch, augment=False),
         num_workers=workers,
         persistent_workers=workers > 0,
     )
@@ -233,7 +199,6 @@ def train(mod):
             if m["miou"] > best_miou:
                 best_miou = m["miou"]
                 torch.save(model.state_dict(), out_dir / "best_model.pt")
-
 
         model_eval.load_state_dict(torch.load(out_dir / "best_model.pt", map_location="cpu"))
         model_eval.to(device)
