@@ -11,22 +11,26 @@ import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import DataLoader
 
-from src.cnn_v1 import CNN_1
+from src.cnn import CNN
 from src.fast_scnn import FSCN
 from src.rellis import MAX_DEPTH as RELLIS_MAX_DEPTH
 from src.rellis import RELLISDataset
 
 N_CLASSES = 20
-IN_CHANNELS = 3
+IN_CHANNELS = 4
 MAX_DEPTH = 80.0
-IMAGE_SIZE = None
+IMAGE_SIZE = (1024, 640)
+EPOCHS = 1000
+LR = 1e-3
+BATCH_SIZE = 8
+PATIENCE = 10
 
 
 def build_model(mod):
     if mod == 1:
-        return CNN_1(IN_CHANNELS, N_CLASSES), Path("results/UNET_4CH")
+        return CNN(IN_CHANNELS, N_CLASSES), Path("results/UNET_4CH")
     if mod == 4:
-        return FSCN(N_CLASSES, in_ch=IN_CHANNELS), Path("results/FSCN_3CH")
+        return FSCN(N_CLASSES, in_ch=IN_CHANNELS), Path("results/FSCN_4CH")
     raise ValueError(f"Neznámy model mod={mod}")
 
 
@@ -51,8 +55,7 @@ def collate_batch(batch, *, augment: bool):
         ann = sample["annotation"]
         depth = prepare_lidar_channel(sample["lidar"])
 
-        x = img
-        #x = np.concatenate([img.astype(np.float32) / 255.0, depth[..., None]], axis=-1)
+        x = np.concatenate([img.astype(np.float32) / 255.0, depth[..., None]], axis=-1)
 
         if augment:
             if random.random() < 0.5:
@@ -113,10 +116,6 @@ def evaluate(model, loader, device):
 
 
 def train(mod):
-    num_epochs = 45
-    lr = 1e-3
-    batch_size = 8
-
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using {device}")
 
@@ -129,7 +128,7 @@ def train(mod):
     pin_memory = device.type == "cuda"
     train_loader = DataLoader(
         train_set,
-        batch_size,
+        BATCH_SIZE,
         shuffle=True,
         collate_fn=partial(collate_batch, augment=True),
         num_workers=workers,
@@ -138,7 +137,7 @@ def train(mod):
     )
     test_loader = DataLoader(
         test_set,
-        batch_size,
+        BATCH_SIZE,
         shuffle=False,
         collate_fn=partial(collate_batch, augment=False),
         num_workers=workers,
@@ -147,7 +146,7 @@ def train(mod):
     )
     val_loader = DataLoader(
         val_set,
-        batch_size,
+        BATCH_SIZE,
         shuffle=False,
         collate_fn=partial(collate_batch, augment=False),
         num_workers=workers,
@@ -163,14 +162,15 @@ def train(mod):
     csv_path = out_dir / f"metrics_{datetime.now():%Y%m%d_%H%M%S}.csv"
     fieldnames = ["epoch", "train_loss", "test_loss", "accuracy", "miou", "f1", "epoch_seconds"]
 
-    optimizer = optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
-    best_miou = -1.0
+    optimizer = optim.AdamW(model.parameters(), lr=LR, weight_decay=1e-4)
+    best_loss = float("inf")
+    wait = 0
 
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
 
-        for epoch in range(1, num_epochs + 1):
+        for epoch in range(1, EPOCHS + 1):
             start = time.perf_counter()
             train_loss = 0.0
 
@@ -188,7 +188,7 @@ def train(mod):
             m = evaluate(model, test_loader, device)
 
             print(
-                f"Epoch {epoch}/{num_epochs} | train loss {train_loss:.4f} | test loss {m['loss']:.4f} | "
+                f"Epoch {epoch}/{EPOCHS} | train loss {train_loss:.4f} | test loss {m['loss']:.4f} | "
                 f"acc {m['accuracy']:.2f}% | mIoU {m['miou']:.2f}% | F1 {m['f1']:.2f}% | "
                 f"time {epoch_time:.1f}s"
             )
@@ -204,9 +204,16 @@ def train(mod):
             })
             f.flush()
 
-            if m["miou"] > best_miou:
-                best_miou = m["miou"]
+            # Early stopping podľa test loss
+            if m["loss"] < best_loss:
+                best_loss = m["loss"]
+                wait = 0
                 torch.save(model.state_dict(), out_dir / "best_model.pt")
+            else:
+                wait += 1
+                if wait >= PATIENCE:
+                    print(f"Stopping at epoch {epoch}")
+                    break
 
         model_eval.load_state_dict(torch.load(out_dir / "best_model.pt", map_location="cpu"))
         model_eval.to(device)
@@ -228,3 +235,4 @@ def train(mod):
 
 if __name__ == "__main__":
     train(4)
+    train(1)
