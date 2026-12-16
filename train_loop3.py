@@ -17,16 +17,16 @@ from src.rellis import MAX_DEPTH as RELLIS_MAX_DEPTH
 from src.rellis import RELLISDataset
 
 N_CLASSES = 20
-IN_CHANNELS = 4
+IN_CHANNELS = 3
 MAX_DEPTH = 80.0
-IMAGE_SIZE = (1024, 640)
+IMAGE_SIZE = None
 
 
 def build_model(mod):
     if mod == 1:
         return CNN_1(IN_CHANNELS, N_CLASSES), Path("results/UNET_4CH")
     if mod == 4:
-        return FSCN(N_CLASSES, in_ch=IN_CHANNELS), Path("results/FSCN_4CH")
+        return FSCN(N_CLASSES, in_ch=IN_CHANNELS), Path("results/FSCN_3CH")
     raise ValueError(f"Neznámy model mod={mod}")
 
 
@@ -51,7 +51,8 @@ def collate_batch(batch, *, augment: bool):
         ann = sample["annotation"]
         depth = prepare_lidar_channel(sample["lidar"])
 
-        x = np.concatenate([img.astype(np.float32) / 255.0, depth[..., None]], axis=-1)
+        x = img
+        #x = np.concatenate([img.astype(np.float32) / 255.0, depth[..., None]], axis=-1)
 
         if augment:
             if random.random() < 0.5:
@@ -73,7 +74,10 @@ def collate_batch(batch, *, augment: bool):
 
 
 def to_device(images, targets, device):
-    return images.to(device).float(), targets.to(device).long()
+    non_blocking = device.type == "cuda"
+    images = images.to(device, non_blocking=non_blocking).float()
+    targets = targets.to(device, non_blocking=non_blocking).long()
+    return images, targets
 
 
 @torch.no_grad()
@@ -122,12 +126,14 @@ def train(mod):
     print(f"Training samples: {len(train_set)}, test samples: {len(test_set)}")
 
     workers = 0 if device.type == "cpu" else 4
+    pin_memory = device.type == "cuda"
     train_loader = DataLoader(
         train_set,
         batch_size,
         shuffle=True,
         collate_fn=partial(collate_batch, augment=True),
         num_workers=workers,
+        pin_memory=pin_memory,
         persistent_workers=workers > 0,
     )
     test_loader = DataLoader(
@@ -136,6 +142,7 @@ def train(mod):
         shuffle=False,
         collate_fn=partial(collate_batch, augment=False),
         num_workers=workers,
+        pin_memory=pin_memory,
         persistent_workers=workers > 0,
     )
     val_loader = DataLoader(
@@ -144,6 +151,7 @@ def train(mod):
         shuffle=False,
         collate_fn=partial(collate_batch, augment=False),
         num_workers=workers,
+        pin_memory=pin_memory,
         persistent_workers=workers > 0,
     )
 
@@ -220,4 +228,3 @@ def train(mod):
 
 if __name__ == "__main__":
     train(4)
-    train(1)
